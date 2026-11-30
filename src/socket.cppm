@@ -30,6 +30,8 @@ import :platform;
 
 namespace mcpplibs::tinyhttps {
 
+inline std::atomic<bool> platform_started_{ false };
+
 #ifdef TINYHTTPS_WINSOCK
 using SocketHandle = SOCKET;
 constexpr SocketHandle INVALID_SOCKET_FD = INVALID_SOCKET;
@@ -117,6 +119,9 @@ public:
     }
 
     bool connect(const char* host, int port, int timeoutMs) {
+        // Winsock first: a socket or getaddrinfo before WSAStartup fails with
+        // WSANOTINITIALISED, which reaches the caller as a bare "Connection failed".
+        ensure_platform_started();
         // Close existing connection if any
         if (is_valid()) {
             close();
@@ -371,6 +376,22 @@ public:
         WSAStartup(MAKEWORD(2, 2), &wsaData);
 #endif
     }
+
+    // Winsock must be started before the first socket or getaddrinfo, and a
+    // library cannot assume its user did it: 0.3.5 never called platform_init
+    // itself, and on Windows every request then ended in "Connection failed"
+    // (status 0, nothing saying why). Every path that opens a socket calls
+    // this first; it runs once per process, and platform_started says whether.
+    static void ensure_platform_started() {
+        static const bool once = [] {
+            platform_init();
+            platform_started_.store(true);
+            return true;
+        }();
+        (void)once;
+    }
+
+    static bool platform_started() { return platform_started_.load(); }
 
     static void platform_cleanup() {
 #ifdef TINYHTTPS_WINSOCK
