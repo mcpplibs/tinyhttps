@@ -212,6 +212,44 @@ public:
     // answer differently per path.
     const std::string& request() const { return request_; }
 
+    // The body of that request, as many bytes as its Content-Length declared.
+    const std::string& body() const { return body_; }
+
+    // Encrypts `data` and sends only the first `keep` bytes of what it became,
+    // so the client holds part of a TLS record and waits for the rest — a peer
+    // that stopped inside a record, with the connection still open (#28). The
+    // session cannot be used for anything else afterwards: park or close it.
+    bool write_cut(std::string_view data, std::size_t keep) {
+        std::string sealed;
+        mbedtls_ssl_set_bio(&ssl_, &sealed, +[](void* ctx, const unsigned char* buf, size_t len) -> int {
+            static_cast<std::string*>(ctx)->append(reinterpret_cast<const char*>(buf), len);
+            return static_cast<int>(len);
+        }, mbedtls_net_recv, nullptr);
+        const bool sealedAll = write(data);
+        mbedtls_ssl_set_bio(&ssl_, &net_, mbedtls_net_send, mbedtls_net_recv, nullptr);
+        if (!sealedAll) return false;
+        if (keep > sealed.size()) keep = sealed.size();
+        std::size_t sent = 0;
+        while (sent < keep) {
+            int ret = mbedtls_net_send(&net_, reinterpret_cast<const unsigned char*>(sealed.data() + sent),
+                                       keep - sent);
+            if (ret <= 0) return false;
+            sent += static_cast<std::size_t>(ret);
+        }
+        return true;
+    }
+
+    // Reads up to `len` decrypted bytes of what the client sends; 0 at its end
+    // or when the server is stopped. For a hook that reads a request its own way.
+    int read_some(char* buf, std::size_t len) {
+        for (;;) {
+            if (!wait_readable()) return 0;
+            int ret = mbedtls_ssl_read(&ssl_, reinterpret_cast<unsigned char*>(buf), len);
+            if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            return ret > 0 ? ret : 0;
+        }
+    }
+
     // Splices what this connection decrypts to 127.0.0.1:`port`, and what comes
     // back from there into it, until either side ends. This is what makes the
     // server a proxy for the proxy tests: after it answers a CONNECT, the
@@ -251,7 +289,8 @@ private:
             if (request_.size() > 65536) return false;
         }
         std::size_t bodyLen = declared_body_length(request_);
-        std::string sink;
+        std::string& sink = body_;
+        sink.clear();
         while (sink.size() < bodyLen) {
             if (!wait_readable()) return false;
             unsigned char buf[4096];
@@ -286,6 +325,7 @@ private:
     mbedtls_net_context net_ {};
     mbedtls_ssl_context ssl_ {};
     std::string request_;
+    std::string body_;
     bool closed_ { false };
 };
 
@@ -296,10 +336,21 @@ public:
     // Return true to serve another request on the same connection.
     using Handler = std::function<bool(Conn&, int index)>;
 
+    // Runs once per connection, after the handshake and before the first
+    // request is read, for a test that reads the request its own way or not at
+    // all. Return true to go on to `Handler`, false to end the connection.
+    using AfterHandshake = std::function<bool(Conn&)>;
+
+
     // Serves `certPem`/`keyPem`, the default pair unless a test needs another.
     explicit Server(Handler handler, const char* certPem = kCertPem,
                     const char* keyPem = kKeyPem)
-        : handler_(std::move(handler)), certPem_(certPem), keyPem_(keyPem) {
+        : Server(std::move(handler), AfterHandshake{}, certPem, keyPem) {}
+
+    Server(Handler handler, AfterHandshake afterHandshake,
+           const char* certPem = kCertPem, const char* keyPem = kKeyPem)
+        : handler_(std::move(handler)), afterHandshake_(std::move(afterHandshake)),
+          certPem_(certPem), keyPem_(keyPem) {
         mbedtls_net_init(&listener_);
         // Port 0: the OS picks a free one, which is what lets tests run
         // concurrently and on a machine where anything might already be bound.
@@ -434,6 +485,11 @@ private:
             }
         }
 
+        if (afterHandshake_ && !afterHandshake_(conn)) {
+            conn.shutdown();
+            cleanup();
+            return;
+        }
         while (!stopping_.load()) {
             if (!conn.read_request()) break;
             const int index = requests_.fetch_add(1);
@@ -444,6 +500,7 @@ private:
     }
 
     Handler handler_;
+    AfterHandshake afterHandshake_;
     const char* certPem_;
     const char* keyPem_;
     mbedtls_net_context listener_ {};

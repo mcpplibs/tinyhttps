@@ -16,11 +16,49 @@ namespace mcpplibs::tinyhttps {
 
 export enum class Method { GET, POST, PUT, DELETE_, PATCH, HEAD };
 
+// A request body read in pieces rather than held in memory, for an upload of a
+// file or of anything else whose length is known before the first byte is sent.
+//
+// `read` fills `out` with the bytes that start at `offset` and returns how many
+// it wrote: more than zero until `size` bytes have been read, and -1 when the
+// source cannot be read. It is called with increasing offsets from 0, and again
+// from 0 when the request is sent once more (a stale pooled connection, a 307 or
+// 308 redirect), which is why it takes an offset instead of keeping a position.
+// The body is sent with `Content-Length: size`, never chunked: the platforms
+// this library talks to refuse a chunked upload.
+export struct BodySource {
+    std::int64_t size { 0 };
+    std::function<std::int64_t(std::int64_t offset, std::span<char> out)> read;
+
+    // The bytes of a file, read as they are sent. Empty when the file cannot
+    // be opened; the size is the file's when this is called.
+    static std::optional<BodySource> file(const std::filesystem::path& path) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec) return std::nullopt;
+        auto stream = std::make_shared<std::ifstream>(path, std::ios::binary);
+        if (!*stream) return std::nullopt;
+        BodySource source;
+        source.size = static_cast<std::int64_t>(size);
+        source.read = [stream](std::int64_t offset, std::span<char> out) -> std::int64_t {
+            stream->clear();
+            stream->seekg(offset);
+            if (!*stream) return -1;
+            stream->read(out.data(), static_cast<std::streamsize>(out.size()));
+            const auto got = stream->gcount();
+            return got > 0 ? static_cast<std::int64_t>(got) : -1;
+        };
+        return source;
+    }
+};
+
 export struct HttpRequest {
     Method method { Method::GET };
     std::string url;
     std::map<std::string, std::string> headers;
     std::string body;
+    // A body streamed from a source instead of `body`, which must then be empty.
+    std::optional<BodySource> bodySource;
 
     static HttpRequest post(std::string_view url, std::string_view body) {
         return { Method::POST, std::string(url),
@@ -429,7 +467,8 @@ read_complete_line(TlsSocket& sock, int timeoutMs, bool* sawBytes = nullptr) {
             return std::unexpected("connection closed before CRLF");
         }
         if (r.status != ReadStatus::Data) {
-            return std::unexpected("read error before CRLF");
+            return std::unexpected(sock.idle_timeout_hit() ? "timed out before CRLF"
+                                                           : "read error before CRLF");
         }
         if (sawBytes) *sawBytes = true;
 
@@ -452,11 +491,15 @@ read_complete_line(TlsSocket& sock, int timeoutMs, bool* sawBytes = nullptr) {
 // `TlsSocket::write` reports back-pressure as 0. This used to answer that by
 // retrying immediately once and giving up if the second attempt also returned 0
 // — so a slow peer reached the caller as an unexplained "Write failed". Waiting
-// on the socket is what the 0 was asking for; the total wait is bounded by
-// `timeoutMs` so a peer that never drains cannot stall the call.
-static bool write_all(TlsSocket& sock, const std::string& data, int timeoutMs) {
-    const auto deadline = std::chrono::steady_clock::now()
-                        + std::chrono::milliseconds(timeoutMs);
+// on the socket is what the 0 was asking for.
+//
+// The bound is on the time without progress, not on the whole write: until 0.3.6
+// `timeoutMs` bounded the whole buffer, so a body that needed longer than that to
+// cross a slow link failed while it was still moving (#28). A peer that never
+// drains is still bounded, here and by the idle bound on each `send`.
+static bool write_all(TlsSocket& sock, std::string_view data, int timeoutMs) {
+    auto deadline = std::chrono::steady_clock::now()
+                  + std::chrono::milliseconds(timeoutMs);
     std::size_t total = 0;
     while (total < data.size()) {
         int ret = sock.write(data.data() + total,
@@ -470,8 +513,32 @@ static bool write_all(TlsSocket& sock, const std::string& data, int timeoutMs) {
             continue;
         }
         total += static_cast<std::size_t>(ret);
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     }
     return true;
+}
+
+// Sends a streamed body in slices. Empty on success, else why it stopped: the
+// source failed or ended early (then nothing more is written, and the server,
+// still owed bytes, cannot act on the request), or the write failed.
+static std::string write_source(TlsSocket& sock, const BodySource& source, int timeoutMs) {
+    std::vector<char> slice(64 * 1024);
+    std::int64_t offset = 0;
+    while (offset < source.size) {
+        const auto want = static_cast<std::size_t>(
+            source.size - offset < static_cast<std::int64_t>(slice.size())
+                ? source.size - offset : static_cast<std::int64_t>(slice.size()));
+        const auto got = source.read ? source.read(offset, std::span<char>(slice.data(), want)) : -1;
+        if (got <= 0 || got > static_cast<std::int64_t>(want)) {
+            return "Request body source failed at byte " + std::to_string(offset)
+                 + " of " + std::to_string(source.size);
+        }
+        if (!write_all(sock, std::string_view(slice.data(), static_cast<std::size_t>(got)), timeoutMs)) {
+            return "Write failed";
+        }
+        offset += got;
+    }
+    return {};
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -909,9 +976,12 @@ public:
 
     // `stop` can be stopped from another thread to abandon the request: the
     // call returns within about 50 ms with `cancelled` set, and the connection
-    // is closed rather than pooled. It cannot interrupt name resolution or a
-    // write blocked because the server is not reading.
+    // is closed rather than pooled. It cannot interrupt name resolution.
+    //
+    // A request with both `body` and `bodySource` is refused before anything
+    // is sent: `statusCode` 0 and a `statusText` that says so.
     HttpResponse send(const HttpRequest& request, std::stop_token stop = {}) {
+        if (auto refused = refuse_two_bodies(request)) return *refused;
         return send_impl(request, 0, stop);
     }
 
@@ -922,6 +992,7 @@ public:
     HttpResponse send_stream(const HttpRequest& request, SseCallbackFn callback,
                              std::stop_token stop = {}) {
         if (stop.stop_requested()) return cancelled_response();
+        if (auto refused = refuse_two_bodies(request)) return *refused;
         HttpResponse response;
 
         auto parsed = parse_url(request.url);
@@ -935,7 +1006,8 @@ public:
         PooledConnection guard(pool_, poolKey);
 
         auto exchange = perform_exchange(parsed, poolKey,
-                                         build_request(request, parsed), guard, stop);
+                                         build_request(request, parsed), guard, stop,
+                                         request.bodySource ? &*request.bodySource : nullptr);
         if (!exchange.error.empty()) {
             response.statusCode = 0;
             response.statusText = exchange.error;
@@ -1000,6 +1072,15 @@ private:
         bool cancelled { false };
     };
 
+    static std::optional<HttpResponse> refuse_two_bodies(const HttpRequest& request) {
+        if (!request.bodySource || request.body.empty()) return std::nullopt;
+        HttpResponse response;
+        response.statusText = "A request has a body or a body source, not both";
+        response.bodyComplete = false;
+        response.bodyError = response.statusText;
+        return response;
+    }
+
     static HttpResponse cancelled_response() {
         HttpResponse response;
         response.statusText = "Cancelled";
@@ -1025,7 +1106,11 @@ private:
             }
             reqStr += "\r\n";
         }
-        if (!request.body.empty() && !has_header(request.headers, "Content-Length")) {
+        if (request.bodySource && !has_header(request.headers, "Content-Length")) {
+            reqStr += "Content-Length: ";
+            reqStr += std::to_string(request.bodySource->size);
+            reqStr += "\r\n";
+        } else if (!request.body.empty() && !has_header(request.headers, "Content-Length")) {
             reqStr += "Content-Length: ";
             reqStr += std::to_string(request.body.size());
             reqStr += "\r\n";
@@ -1080,7 +1165,8 @@ private:
     // only when no response byte has arrived. See `retryOnStaleConnection`.
     Exchange perform_exchange(const ParsedUrl& parsed, const std::string& poolKey,
                               const std::string& reqStr, PooledConnection& guard,
-                              std::stop_token stop = {}) {
+                              std::stop_token stop = {},
+                              const BodySource* source = nullptr) {
         // Drops the connection; a stop request outranks whatever went wrong.
         auto fail = [&](std::string message) -> Exchange {
             guard.drop();
@@ -1115,6 +1201,11 @@ private:
                 }
             }
 
+            // Every recv and send of this exchange waits at most this long for
+            // progress (#28). Set after the connection is open: inside an
+            // https:// proxy's tunnel the socket at the bottom exists only then.
+            sock->set_idle_timeout(config_.readTimeoutMs);
+
             const bool mayRetry = reused && attempt == 0
                                && config_.retryOnStaleConnection;
 
@@ -1128,6 +1219,14 @@ private:
             if (!write_all(*sock, reqStr, config_.readTimeoutMs)) {
                 if (mayRetry) { guard.reset(); continue; }
                 return fail("Write failed");
+            }
+            // A streamed body follows its head. A source that fails is not
+            // retried: it would fail the same way, and the server, owed bytes,
+            // has acted on nothing.
+            if (source != nullptr) {
+                auto why = write_source(*sock, *source, config_.readTimeoutMs);
+                if (why == "Write failed" && mayRetry) { guard.reset(); continue; }
+                if (!why.empty()) return fail(std::move(why));
             }
 
             auto head = read_response_head(*sock, config_.readTimeoutMs);
@@ -1197,7 +1296,8 @@ private:
         PooledConnection guard(pool_, poolKey);
 
         auto exchange = perform_exchange(parsed, poolKey,
-                                         build_request(request, parsed), guard, stop);
+                                         build_request(request, parsed), guard, stop,
+                                         request.bodySource ? &*request.bodySource : nullptr);
         if (!exchange.error.empty()) {
             response.statusCode = 0;
             response.statusText = exchange.error;
@@ -1246,6 +1346,7 @@ private:
                 if (response.statusCode != 307 && response.statusCode != 308) {
                     redirectReq.method = Method::GET;
                     redirectReq.body.clear();
+                    redirectReq.bodySource.reset();
                 }
                 // Settle before recursing: the inner call may put its own
                 // connection into the pool under this same key, and a guard
@@ -1288,7 +1389,8 @@ private:
         request.headers = { {"User-Agent", "tinyhttps/1.0"}, {"Accept", "*/*"} };
 
         auto exchange = perform_exchange(parsed, poolKey,
-                                         build_request(request, parsed), guard, stop);
+                                         build_request(request, parsed), guard, stop,
+                                         request.bodySource ? &*request.bodySource : nullptr);
         if (!exchange.error.empty()) {
             result.error = exchange.error;
             result.cancelled = exchange.cancelled;

@@ -15,6 +15,7 @@ module;
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <sys/types.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -55,7 +56,8 @@ public:
     // Move constructor
     Socket(Socket&& other) noexcept
         : fd_(other.fd_), stop_(std::move(other.stop_)), deadline_(other.deadline_)
-        , deadline_hit_(other.deadline_hit_) {
+        , deadline_hit_(other.deadline_hit_), idleTimeoutMs_(other.idleTimeoutMs_)
+        , idle_hit_(other.idle_hit_) {
         other.fd_ = INVALID_SOCKET_FD;
     }
 
@@ -67,6 +69,8 @@ public:
             stop_ = std::move(other.stop_);
             deadline_ = other.deadline_;
             deadline_hit_ = other.deadline_hit_;
+            idleTimeoutMs_ = other.idleTimeoutMs_;
+            idle_hit_ = other.idle_hit_;
             other.fd_ = INVALID_SOCKET_FD;
         }
         return *this;
@@ -82,41 +86,49 @@ public:
 
     [[nodiscard]] bool stop_possible() const { return stop_.stop_possible(); }
 
-    // Bounds the TLS handshake: until it is cleared, `wait_before_recv` gives up
-    // once this time has passed. Cleared once the handshake is over.
+    // Bounds the TLS handshake: until it is cleared, `wait_before_recv` and
+    // `wait_before_send` give up once this time has passed. Cleared once the
+    // handshake is over.
     void set_deadline(std::optional<std::chrono::steady_clock::time_point> deadline) {
         deadline_ = deadline;
         deadline_hit_ = false;
     }
 
-    // True once `wait_before_recv` gave up because of the deadline.
+    // True once a wait gave up because of the deadline.
     [[nodiscard]] bool deadline_hit() const { return deadline_hit_; }
 
-    // What `bio_recv` calls ahead of a `recv` that would otherwise block. True
-    // when a `recv` now will not block. With neither a token nor a deadline it
-    // answers true without waiting, so the plain `recv` is as it was.
+    // Bounds every `recv` and `send` of the connection: each waits at most
+    // `timeoutMs` for the socket to become ready, and gives up after that. A
+    // negative value waits without limit, as before 0.3.7.
     //
-    // A wait that ends before the deadline is waited again for what is left: a
-    // signal ends `poll` with EINTR even under SA_RESTART, which the blocking
-    // `recv` this wait stands in front of would have restarted. The deadline is
-    // hit only when the clock says so.
-    bool wait_before_recv() {
-        if (!stop_.stop_possible() && !deadline_) return true;
-        for (;;) {
-            int wait = -1;
-            if (deadline_) {
-                const auto left = std::chrono::ceil<std::chrono::milliseconds>(
-                    *deadline_ - std::chrono::steady_clock::now()).count();
-                wait = left > 0 ? static_cast<int>(left) : 0;
-            }
-            if (wait_readable(wait)) return true;
-            if (stop_.stop_requested() || !deadline_) return false;
-            if (std::chrono::steady_clock::now() >= *deadline_) {
-                deadline_hit_ = true;
-                return false;
-            }
-        }
+    // WHY EVERY CALL AND NOT ONLY THE WAIT BEFORE A READ. The HTTP reader waits
+    // with `readTimeoutMs` before it reads, but once the first bytes of a TLS
+    // record have arrived that wait answers true, and mbedtls completes the
+    // record through `bio_recv`. A peer that stopped inside the record held that
+    // `recv` for good (issue #28): with `readTimeoutMs = 5000` a request was still
+    // waiting after 40 s. A write to a peer that stopped reading held `send` the
+    // same way. The bound is on each call, so a transfer that keeps moving is
+    // never cut, however long it takes in total.
+    void set_idle_timeout(int timeoutMs) {
+        idleTimeoutMs_ = timeoutMs;
+        idle_hit_ = false;
+        set_send_timeout(timeoutMs);
     }
+
+    // True once a wait gave up because the idle bound passed.
+    [[nodiscard]] bool idle_timeout_hit() const { return idle_hit_; }
+
+    // What `bio_recv` and `bio_send` call ahead of a `recv` or `send` that would
+    // otherwise block. True when the call now will not block. With no token, no
+    // deadline and no idle bound they answer true without waiting, so the plain
+    // call is as it was.
+    //
+    // A wait that ends before its end is waited again for what is left: a
+    // signal ends `poll` with EINTR even under SA_RESTART, which the blocking
+    // call this wait stands in front of would have restarted. A bound is hit
+    // only when the clock says so.
+    bool wait_before_recv() { return wait_before_io(true); }
+    bool wait_before_send() { return wait_before_io(false); }
 
     bool connect(const char* host, int port, int timeoutMs) {
         // Winsock first: a socket or getaddrinfo before WSAStartup fails with
@@ -404,6 +416,59 @@ private:
     std::stop_token stop_;
     std::optional<std::chrono::steady_clock::time_point> deadline_;
     bool deadline_hit_ = false;
+    int idleTimeoutMs_ = -1;
+    bool idle_hit_ = false;
+
+    // A send the poll found room for can still block, when the peer stops
+    // reading part-way through it and the call wants more room than was free:
+    // poll reports a socket writable once some room is free, not all that a
+    // record needs. The kernel's own send timeout bounds that one call. A
+    // runtime that ignores the option leaves the poll as the only bound.
+    void set_send_timeout(int timeoutMs) {
+        if (!is_valid()) return;
+#ifdef TINYHTTPS_WINSOCK
+        DWORD ms = timeoutMs > 0 ? static_cast<DWORD>(timeoutMs) : 0;
+        ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof ms);
+#else
+        struct timeval tv {};
+        if (timeoutMs > 0) {
+            tv.tv_sec = timeoutMs / 1000;
+            tv.tv_usec = (timeoutMs % 1000) * 1000;
+        }
+        ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+    }
+
+    // The wait behind `wait_before_recv` and `wait_before_send`: until the
+    // socket is ready, a stop is requested, or the nearer of the deadline and
+    // the idle bound passes. The idle bound starts at the call.
+    bool wait_before_io(bool forRead) {
+        using Clock = std::chrono::steady_clock;
+        if (!stop_.stop_possible() && !deadline_ && idleTimeoutMs_ < 0) return true;
+        std::optional<Clock::time_point> idleEnd;
+        if (idleTimeoutMs_ >= 0) idleEnd = Clock::now() + std::chrono::milliseconds(idleTimeoutMs_);
+        for (;;) {
+            std::optional<Clock::time_point> end = deadline_;
+            bool idleIsNearer = false;
+            if (idleEnd && (!end || *idleEnd < *end)) {
+                end = idleEnd;
+                idleIsNearer = true;
+            }
+            int wait = -1;
+            if (end) {
+                const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                    *end - Clock::now()).count();
+                wait = left > 0 ? static_cast<int>(left) : 0;
+            }
+            if (wait_fd(fd_, wait, forRead)) return true;
+            if (stop_.stop_requested() || !end) return false;
+            if (Clock::now() >= *end) {
+                if (idleIsNearer) idle_hit_ = true;
+                else deadline_hit_ = true;
+                return false;
+            }
+        }
+    }
 
     // poll_fd in slices while a token is attached. A negative timeout waits
     // without limit. Not std::min: <winsock2.h> defines a `min` macro.
