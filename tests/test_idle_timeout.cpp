@@ -9,9 +9,9 @@
 // hanging the suite. Before 0.3.7 the first case was still waiting after 40 s
 // with a 5 s timeout.
 //
-// The last case is the other half: the bound is on the time without progress,
-// so a transfer that keeps moving for longer than `readTimeoutMs` in total is
-// not cut.
+// The last two cases are the other half: the bound is on the time without
+// progress, so a transfer that keeps moving for longer than `readTimeoutMs` in
+// total is not cut.
 #include <gtest/gtest.h>
 #include "tls_test_server.hpp"
 
@@ -167,48 +167,61 @@ TEST_F(IdleTimeoutTest, AWriteGivesUpOnAPeerThatStopsReading) {
     EXPECT_LT(since_ms(start), kPromptMs);
 }
 
-// The peer reads one record (at most 16 KiB) a millisecond, about 16 MB/s,
-// and answers once it has the whole body. No wait of the writer comes near the
-// 1 s bound, and 32 MiB at that pace takes more than 2 s in total.
-TEST_F(IdleTimeoutTest, ATransferThatKeepsMovingIsNotCut) {
-    constexpr std::int64_t kBody = 32ll * 1024 * 1024;
-    constexpr int kBoundMs = 1000;
-    std::atomic<std::int64_t> received { -1 };
-    tls_test::Server server([](tls_test::Conn&, int) { return false; },
-                            [&](tls_test::Conn& conn) {
-                                std::string head;
-                                std::vector<char> buf(16 * 1024);
-                                std::int64_t body = 0;
-                                while (body < kBody) {
-                                    const int n = conn.read_some(buf.data(), buf.size());
-                                    if (n <= 0) break;
-                                    std::string_view got(buf.data(), static_cast<std::size_t>(n));
-                                    if (head.find("\r\n\r\n") == std::string::npos) {
-                                        head.append(got);
-                                        const auto end = head.find("\r\n\r\n");
-                                        if (end != std::string::npos) body = static_cast<std::int64_t>(head.size() - end - 4);
-                                    } else {
-                                        body += n;
-                                    }
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                }
-                                received = body;
-                                conn.write(tls_test::ok_response("done"));
-                                return false;
-                            });
+// The other half: the bound is on the time without progress, so a transfer that
+// keeps moving for several times the bound in total is not cut. The pace is set
+// by sleeps of 10 and 20 ms, which every system honours to within its timer's
+// tick (about 16 ms on Windows), far inside the 500 ms bound.
+
+// An upload whose source yields 64 KiB every 10 ms or more, to a peer that reads
+// as fast as it can: 8 MiB take more than 1.2 s.
+TEST_F(IdleTimeoutTest, AnUploadThatKeepsMovingIsNotCut) {
+    constexpr std::int64_t kBody = 8ll * 1024 * 1024;
+    tls_test::Server server([](tls_test::Conn& conn, int) {
+        conn.write(tls_test::ok_response(std::to_string(conn.body().size())));
+        return false;
+    });
     ASSERT_FALSE(server.failed());
 
     https::HttpRequest req;
     req.method = https::Method::PUT;
     req.url = server.url("/upload");
-    req.bodySource = generated(kBody);
+    auto source = generated(kBody);
+    req.bodySource = https::BodySource{source.size, [read = source.read](std::int64_t offset, std::span<char> out) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return read(offset, out);
+    }};
 
-    https::HttpClient client(test_config(kBoundMs));
+    https::HttpClient client(test_config());
     const auto start = Clock::now();
     auto res = client.send(req);
 
     EXPECT_EQ(res.statusCode, 200) << res.statusText;
-    EXPECT_EQ(res.body, "done");
-    EXPECT_EQ(received.load(), kBody);
-    EXPECT_GT(since_ms(start), kBoundMs);
+    EXPECT_EQ(res.body, std::to_string(kBody));
+    EXPECT_GT(since_ms(start), 2 * kReadTimeoutMs);
+}
+
+// A response whose 2 MiB body arrives 32 KiB every 20 ms or more: 1.28 s at
+// least, every wait far inside the bound.
+TEST_F(IdleTimeoutTest, ADownloadThatKeepsMovingIsNotCut) {
+    constexpr std::size_t kSlice = 32 * 1024;
+    constexpr std::size_t kSlices = 64;
+    tls_test::Server server([](tls_test::Conn& conn, int) {
+        const std::string slice(kSlice, 'y');
+        if (!conn.write("HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(kSlice * kSlices) + "\r\n\r\n")) return false;
+        for (std::size_t i = 0; i < kSlices; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (!conn.write(slice)) return false;
+        }
+        return false;
+    });
+    ASSERT_FALSE(server.failed());
+
+    https::HttpClient client(test_config());
+    const auto start = Clock::now();
+    auto res = client.send(get(server.url("/")));
+
+    EXPECT_EQ(res.statusCode, 200) << res.statusText;
+    EXPECT_TRUE(res.bodyComplete) << res.bodyError;
+    EXPECT_EQ(res.body.size(), kSlice * kSlices);
+    EXPECT_GT(since_ms(start), 2 * kReadTimeoutMs);
 }

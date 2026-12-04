@@ -32,9 +32,9 @@ that stopped reading did the same.
 * The errors are the existing ones: `Read timed out before the declared length`,
   `No response`, `Write failed`.
 * `tests/test_idle_timeout.cpp`: a peer that stops inside a record (the head,
-  the body, a stream, a download), a peer that stops reading, and a 32 MiB
-  upload that keeps moving for longer than the bound. Without the bound the
-  first five wait the full 20 s the peer holds on for.
+  the body, a stream, a download), a peer that stops reading, and an upload and
+  a download that keep moving for several times the bound. Without the bound
+  the first five wait the full 20 s the peer holds on for.
 
 ### Streaming a request body
 
