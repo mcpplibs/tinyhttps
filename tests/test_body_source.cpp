@@ -105,20 +105,22 @@ TEST_F(BodySourceTest, AFileIsSentAsItIsRead) {
     tls_test::Server server(keeper.handler());
     ASSERT_FALSE(server.failed());
 
-    auto source = https::BodySource::file(path);
-    ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source->size, static_cast<std::int64_t>(content.size()));
-    auto req = put(server.url("/upload"));
-    req.bodySource = std::move(source);
-    https::HttpClient client(test_config());
-    auto res = client.send(req);
+    {
+        auto source = https::BodySource::file(path);
+        ASSERT_TRUE(source.has_value());
+        EXPECT_EQ(source->size, static_cast<std::int64_t>(content.size()));
+        auto req = put(server.url("/upload"));
+        req.bodySource = std::move(source);
+        https::HttpClient client(test_config());
+        auto res = client.send(req);
 
-    ASSERT_EQ(res.statusCode, 200) << res.statusText;
-    ASSERT_EQ(keeper.bodies.size(), 1u);
-    EXPECT_TRUE(keeper.bodies[0] == content) << "the bytes that arrived differ";
+        ASSERT_EQ(res.statusCode, 200) << res.statusText;
+        ASSERT_EQ(keeper.bodies.size(), 1u);
+        EXPECT_TRUE(keeper.bodies[0] == content) << "the bytes that arrived differ";
+    }   // the source holds the file open; Windows removes no open file
     std::error_code ec;
     std::filesystem::remove(path, ec);
-    EXPECT_FALSE(https::BodySource::file(path).has_value());
+    EXPECT_FALSE(https::BodySource::file(path.string() + ".missing").has_value());
 }
 
 // The server is owed bytes when the source fails, so it acts on nothing; the
