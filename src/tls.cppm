@@ -68,6 +68,12 @@ struct TlsState {
 // BIO callbacks for mbedtls — forward to Socket read/write
 static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
     auto* sock = static_cast<Socket*>(ctx);
+    // With a stop token, a handshake deadline or an idle bound, wait here so
+    // the send below cannot block past any of them: a peer that stopped reading
+    // fills the send buffer, and a blocking send then waits for good (#28).
+    if (!sock->wait_before_send()) {
+        return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
     int ret = sock->write(reinterpret_cast<const char*>(buf), static_cast<int>(len));
     if (ret <= 0) {
         return MBEDTLS_ERR_NET_SEND_FAILED;
@@ -94,8 +100,10 @@ static int bio_send(void* ctx, const unsigned char* buf, size_t len) {
 // complete and correct.
 static int bio_recv(void* ctx, unsigned char* buf, size_t len) {
     auto* sock = static_cast<Socket*>(ctx);
-    // With a stop token or a handshake deadline, wait here so the recv below
-    // cannot block past a stop or the deadline.
+    // With a stop token, a handshake deadline or an idle bound, wait here so
+    // the recv below cannot block past any of them. This is the read that
+    // completes a TLS record once its first bytes have arrived, which no wait
+    // above mbedtls can bound (#28).
     if (!sock->wait_before_recv()) {
         return MBEDTLS_ERR_NET_RECV_FAILED;
     }
@@ -207,6 +215,19 @@ public:
     void set_stop(std::stop_token stop) {
         if (lower_) lower_->set_stop(stop);
         socket_.set_stop(std::move(stop));
+    }
+
+    // Each `recv` and `send` of the connection waits at most `timeoutMs` for
+    // progress; negative waits without limit. Like the token, the bound belongs
+    // to the socket at the bottom, which inside a tunnel is beneath `lower_`.
+    void set_idle_timeout(int timeoutMs) {
+        if (lower_) lower_->set_idle_timeout(timeoutMs);
+        socket_.set_idle_timeout(timeoutMs);
+    }
+
+    // True once a `recv` or `send` gave up because the idle bound passed.
+    [[nodiscard]] bool idle_timeout_hit() const {
+        return lower_ ? lower_->idle_timeout_hit() : socket_.idle_timeout_hit();
     }
 
     // A PEM file of roots to trust in addition to the default store. Call before

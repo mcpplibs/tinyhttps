@@ -66,9 +66,9 @@ is not retried and its redirect is not followed. `download_to_file` reports the
 same in `DownloadToFileResult::cancelled` and `error`, whether the token or its
 `isCancelled` callback asked.
 
-It covers connecting, a proxy's handshake, the TLS handshake, waiting for the
-response and reading it. Name resolution and a write blocked on a server that is
-not reading cannot be interrupted. Without a token nothing changes.
+It covers connecting, a proxy's handshake, the TLS handshake, sending the
+request, waiting for the response and reading it. Name resolution cannot be
+interrupted. Without a token nothing changes.
 
 With libc++ 20 or 22, a file that includes a standard header such as `<thread>`
 and then `import std;` fails to link `std::stop_source::request_stop()` (an
@@ -80,7 +80,7 @@ includes in that file, or use libc++ 23 or libstdc++.
 | field | default | what it decides |
 | --- | --- | --- |
 | `connectTimeoutMs` | 10000 | setting up the connection: the TCP connect, each wait for a proxy's reply, and the TLS handshake, with the proxy and with the target (the handshake as a whole, not each read in it) |
-| `readTimeoutMs` | 60000 | any single read, and the total wait on a blocked write |
+| `readTimeoutMs` | 60000 | the time without progress: each `recv` and `send` of a connection, including one inside a TLS record, waits at most this long; a transfer that keeps moving is not cut, however long it takes |
 | `verifySsl` | true | verify the server certificate against the CA bundle (`SSL_CERT_FILE`, else the Windows `ROOT` certificate store in Windows Sockets builds, else a system location); the connection fails if the certificate is not trusted, has expired or is for another host, or if no bundle is found |
 | `keepAlive` | true | reuse connections between requests |
 | `maxRedirects` | 10 | 0 disables redirect following |
@@ -88,6 +88,29 @@ includes in that file, or use libc++ 23 or libstdc++.
 | `retryOnStaleConnection` | true | resend once when a pooled connection turns out to have been closed while idle |
 | `extraCaFile` | empty | path of a PEM file of CA certificates to trust in addition to the default store, see below |
 | `proxy` | none | proxy URL, see below |
+
+### Streaming a request body
+
+A body that should not be held in memory, such as a file being uploaded, is
+given as a `BodySource`: its size, and a function that reads the bytes at an
+offset. The request is sent with `Content-Length` and the bytes are read as they
+are written.
+
+```cpp
+HttpRequest req;
+req.method = Method::POST;
+req.url = "https://uploads.example.com/assets?name=big.tar.gz";
+req.headers["Content-Type"] = "application/octet-stream";
+req.bodySource = BodySource::file("dist/big.tar.gz");   // empty if unreadable
+auto resp = client.send(req);
+```
+
+`read(offset, out)` returns how many bytes it put in `out`, or -1. It may be
+called again from offset 0 when the request is sent once more, on a stale pooled
+connection or a 307/308 redirect. A source that fails ends the request with
+`statusCode` 0 and `statusText` `Request body source failed at byte N of M`; the
+server, still owed bytes, has not acted on it. A request that sets both `body`
+and `bodySource` is refused before anything is sent.
 
 ### Extra CA certificates
 
@@ -214,14 +237,14 @@ Windows). Locally,
 ### 添加依赖
 
 ```bash
-mcpp add tinyhttps@0.3.6
+mcpp add tinyhttps@0.3.7
 ```
 
 或在 `mcpp.toml` 中手动添加：
 
 ```toml
 [dependencies]
-tinyhttps = "0.3.6"
+tinyhttps = "0.3.7"
 ```
 
 ### 构建
