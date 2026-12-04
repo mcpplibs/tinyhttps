@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.3.7
+
+A connection that stops moving no longer holds a request, wherever it stops, and
+a request body can be streamed from a file or any other source of known length.
+It is a patch release, so a dependency written as a caret range,
+`tinyhttps = "^0.3.1"`, resolves to it. Everything is added; the one change in
+behaviour, a stall inside a TLS record now failing after `readTimeoutMs`, is the
+end of a hang rather than a new failure mode.
+
+### `readTimeoutMs` bounds every `recv` and `send`
+
+[#28](https://github.com/mcpplibs/tinyhttps/issues/28). The wait before a read
+was bounded; the read mbedtls makes to complete a TLS record once its first
+bytes have arrived was not. A peer that stopped inside a record, with the
+connection open, held `send`, `send_stream` and `download_to_file` for good: with
+`readTimeoutMs = 5000` a request was still waiting after 40 s. A write to a peer
+that stopped reading did the same.
+
+* `Socket::set_idle_timeout` bounds each wait before a `recv` or `send` of the
+  connection; `bio_recv` and `bio_send` wait against it. The client sets it to
+  `readTimeoutMs` for every exchange, after the connection is open, so inside an
+  `https://` proxy's tunnel it is the socket at the bottom that carries it.
+  `TlsSocket` gains `set_idle_timeout` and `idle_timeout_hit`; `Socket` gains
+  `wait_before_send`, `idle_timeout_hit` and `set_send_timeout`.
+* The kernel's send timeout (`SO_SNDTIMEO`) is set to the same value, for the
+  send that the poll found room for and that then wants more room than was free.
+* `write_all` bounds the time without progress instead of the whole write, so a
+  large body on a slow link is not cut while it is moving.
+* A stop token now also ends a write blocked on a peer that is not reading.
+* The errors are the existing ones: `Read timed out before the declared length`,
+  `No response`, `Write failed`.
+* `tests/test_idle_timeout.cpp`: a peer that stops inside a record (the head,
+  the body, a stream, a download), a peer that stops reading, and a 32 MiB
+  upload that keeps moving for longer than the bound. Without the bound the
+  first five wait the full 20 s the peer holds on for.
+
+### Streaming a request body
+
+A body had to be a `std::string`, so uploading a file meant holding it in
+memory.
+
+* `BodySource` is a size and a function that reads the bytes at an offset;
+  `HttpRequest::bodySource` sends it with `Content-Length`, in 64 KiB slices.
+  `BodySource::file(path)` reads a file.
+* The source is read again from offset 0 when the request is sent once more, on
+  a stale pooled connection or a 307/308 redirect; a 301, 302 or 303 drops it
+  with the method.
+* A source that fails ends the request with `statusCode` 0 and
+  `Request body source failed at byte N of M`; the server, still owed bytes, has
+  not acted on it. A request with both `body` and `bodySource` is refused before
+  anything is sent.
+* `tests/test_body_source.cpp` compares the bytes the server received.
+
+### CI
+
+* The Windows job runs `test_idle_timeout` and `test_body_source` with the other
+  hermetic tests.
+
 ## 0.3.6
 
 On Windows every request works again. It is a patch release, so a dependency
