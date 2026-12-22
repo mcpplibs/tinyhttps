@@ -24,6 +24,19 @@ TEST(SystemStore, IsFoundWithNothingConfigured) {
     EXPECT_NE(pem.find("-----BEGIN CERTIFICATE-----"), std::string::npos);
 }
 
+// Each system is named by the file its own certificate package writes; a runner is one of them only.
+TEST(SystemStore, TheFileOfEachSystemIsTried) {
+    const auto paths = https::ca_bundle_paths("");
+    for (const char* file : {"/etc/ssl/certs/ca-certificates.crt",                  // Debian, Arch
+                             "/etc/pki/tls/certs/ca-bundle.crt",                    // Fedora
+                             "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                             "/etc/ssl/ca-bundle.pem",                              // openSUSE
+                             "/etc/ssl/cert.pem"}) {                                // macOS, Alpine
+        EXPECT_NE(std::ranges::find(paths, file), paths.end()) << file;
+    }
+    EXPECT_EQ(https::ca_bundle_paths("/p").front(), "/p/etc/tls/cert.pem");
+}
+
 TEST(SystemStore, APublicChainVerifiesAgainstIt) {
     https::Socket::platform_init();
     https::HttpClientConfig config;

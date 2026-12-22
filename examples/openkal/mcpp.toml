@@ -11,7 +11,7 @@ version = "0.1.0"
 # sources either way. That is the claim this directory exists to check.
 [dependencies]
 tinyhttps            = { path = "../.." }
-openkal-llvm-runtime = "0.15.2"
+openkal-llvm-runtime = "^0.22.2"
 
 [targets.smoke]
 kind = "bin"

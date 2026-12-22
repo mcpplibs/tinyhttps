@@ -31,11 +31,11 @@ on:
   workflow_dispatch:
 
 env:
-  # 2026.9.30.2 and not earlier: 2026.9.28.3 refused x86_64-windows-musl
-  # ("cannot be built on this host") before the dependency graph that supplies
-  # its system side, openkal-llvm-runtime, had been resolved.
-  MCPP_VERSION: 2026.9.30.2
-  XLINGS_VERSION: v2026.8.17.2
+  # The package index states the oldest xlings it is read with, and the packages in it are written
+  # for the mcpp of their time: versions left behind fail here before a line is compiled (this
+  # workflow's scheduled runs of 2026-12-15 and 2026-12-21, with mcpp 2026.9.30.2).
+  MCPP_VERSION: 2026.12.22.2
+  XLINGS_VERSION: v2026.12.22.1
   XLINGS_NON_INTERACTIVE: '1'
 
 jobs:
@@ -86,7 +86,7 @@ jobs:
       - name: Cache mcpp sandbox
         uses: actions/cache@v4
         with:
-          path: ~/.xlings/data/xpkgs/xim-x-mcpp/${{ env.MCPP_VERSION }}/registry
+          path: ~/.mcpp/registry
           key: mcpp-sandbox-${{ runner.os }}-mcpp${{ env.MCPP_VERSION }}-${{ matrix.toolchain }}
 
       - name: Select the toolchain
@@ -148,7 +148,7 @@ jobs:
       - name: Cache mcpp sandbox
         uses: actions/cache@v4
         with:
-          path: ~/.xlings/data/xpkgs/xim-x-mcpp/${{ env.MCPP_VERSION }}/registry
+          path: ~/.mcpp/registry
           key: mcpp-sandbox-${{ runner.os }}-mcpp${{ env.MCPP_VERSION }}-llvm@22.1.8
 
       - name: Select the toolchain
@@ -225,7 +225,7 @@ jobs:
       - name: Cache mcpp sandbox
         uses: actions/cache@v4
         with:
-          path: ~/.xlings/data/xpkgs/xim-x-mcpp/${{ env.MCPP_VERSION }}/registry
+          path: ~/.mcpp/registry
           key: mcpp-openkal-${{ runner.os }}-mcpp${{ env.MCPP_VERSION }}-${{ matrix.target }}
 
       # The example builds the library from this checkout (`path = "../.."`) and

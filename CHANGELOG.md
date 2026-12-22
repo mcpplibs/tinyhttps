@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.8
+
+The trusted roots of openSUSE and SLE are found. They are in
+`/etc/ssl/ca-bundle.pem`, which `load_ca_certs` did not try, so every HTTPS
+request on those systems failed unless `SSL_CERT_FILE` was set. The file Fedora
+and RHEL keep them in, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, is
+tried as well, for a system without the older name that links to it.
+
+`ca_bundle_paths(prefix)` answers the files that are tried, in their order.
+
 ## 0.3.7
 
 A connection that stops moving no longer holds a request, wherever it stops, and

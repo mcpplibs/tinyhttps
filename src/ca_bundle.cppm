@@ -98,6 +98,28 @@ auto system_store_pem() -> std::string {
 
 } // anonymous namespace
 
+// The files a system without a store of its own keeps its trusted roots in, in the order they are
+// tried. `prefix` is $PREFIX, empty when it is unset.
+export auto ca_bundle_paths(std::string_view prefix) -> std::vector<std::string> {
+    std::vector<std::string> paths;
+    // Non-FHS prefixes (Termux et al. ship the bundle under $PREFIX). Probed
+    // before /etc so a Termux session — where /etc/ssl doesn't exist and TLS
+    // otherwise fails with "Connection failed" on every HTTPS fetch — works.
+    if (!prefix.empty()) {
+        paths.emplace_back(std::string(prefix) + "/etc/tls/cert.pem");
+        paths.emplace_back(std::string(prefix) + "/etc/ssl/cert.pem");
+    }
+    // Default Termux prefix, in case PREFIX is unset (e.g. under su / cron).
+    paths.emplace_back("/data/data/com.termux/files/usr/etc/tls/cert.pem");
+
+    paths.emplace_back("/etc/ssl/certs/ca-certificates.crt");                // Debian, Ubuntu, Arch, Gentoo
+    paths.emplace_back("/etc/pki/tls/certs/ca-bundle.crt");                  // Fedora, RHEL
+    paths.emplace_back("/etc/ssl/ca-bundle.pem");                            // openSUSE, SLE
+    paths.emplace_back("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"); // Fedora, RHEL: what the entry above links to
+    paths.emplace_back("/etc/ssl/cert.pem");                                 // macOS, Alpine, FreeBSD
+    return paths;
+}
+
 export auto load_ca_certs() -> std::string {
     // 1. SSL_CERT_FILE — the OpenSSL/curl convention and an explicit escape
     //    hatch. Relocatable distros (Termux, Nix, conda) set it because their
@@ -116,24 +138,9 @@ export auto load_ca_certs() -> std::string {
         }
     }
 
-    std::vector<std::string> ca_paths;
-
-    // 2. Non-FHS prefixes (Termux et al. ship the bundle under $PREFIX). Probed
-    //    before /etc so a Termux session — where /etc/ssl doesn't exist and TLS
-    //    otherwise fails with "Connection failed" on every HTTPS fetch — works.
-    if (const char* prefix = std::getenv("PREFIX"); prefix && *prefix) {
-        ca_paths.emplace_back(std::string(prefix) + "/etc/tls/cert.pem");
-        ca_paths.emplace_back(std::string(prefix) + "/etc/ssl/cert.pem");
-    }
-    // Default Termux prefix, in case PREFIX is unset (e.g. under su / cron).
-    ca_paths.emplace_back("/data/data/com.termux/files/usr/etc/tls/cert.pem");
-
-    // 3. Known system CA bundle locations.
-    ca_paths.emplace_back("/etc/ssl/certs/ca-certificates.crt"); // Debian/Ubuntu
-    ca_paths.emplace_back("/etc/pki/tls/certs/ca-bundle.crt");   // RHEL/CentOS
-    ca_paths.emplace_back("/etc/ssl/cert.pem");                  // macOS / Alpine
-
-    for (auto& path : ca_paths) {
+    // 2. The files the known systems keep them in.
+    const char* prefix = std::getenv("PREFIX");
+    for (auto& path : ca_bundle_paths(prefix ? prefix : "")) {
         auto pem = read_file(path.c_str());
         if (!pem.empty()) {
             return pem;
