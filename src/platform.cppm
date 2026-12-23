@@ -46,13 +46,13 @@ import std;
 // not define, so `socket.cppm`'s `#ifdef` for it simply does not compile in.
 //
 // One difference that IS live above openkal: connect() completes before it
-// returns even on a non-blocking descriptor, because `kal_net_connect` has no
-// form that begins a connection and reports its outcome later
-// (`port/src/okm_net.c:454-467`). `Socket::connect_addrinfo` therefore never
-// sees EINPROGRESS, never reaches its poll, and `connectTimeoutMs` is not
-// enforced for the TCP connect on that stack. Nothing here can fix that — the
-// bound would have to come from openkal — and nothing here needs to know it at
-// compile time, which is why there is no `is_openkal`.
+// returns even on a non-blocking descriptor, because openkal has no form that
+// begins a connection and reports its outcome later (openkal-musl,
+// `port/src/okm_net.c`, at `okm_sock_connect`). At an address nobody answers at
+// it returned after the system's own patience, two minutes on Linux, whatever
+// `connectTimeoutMs` said. `connect_may_block` states where that can be, and
+// `Socket::begin_connect` makes the call on a thread of its own there and stops
+// waiting for it when the bound has passed (0.3.9).
 //
 // Sole runtime concern today: hostname resolution on platforms where libc can't
 // do it.
@@ -69,6 +69,18 @@ namespace mcpplibs::tinyhttps::platform {
 // Compile-time platform flag for `if constexpr` at call sites.
 export inline constexpr bool uses_winsock =
 #ifdef TINYHTTPS_WINSOCK
+    true;
+#else
+    false;
+#endif
+
+// Whether `::connect` on a non-blocking socket may return only once the
+// connection stands or has failed. The C library is what answers it, and musl is
+// the one that exists above openkal (`TINYHTTPS_POSIX_SOCKETS`, mcpp.toml). Musl
+// on Linux itself returns at once; nothing at compile time tells the two apart,
+// and there the thread ends as soon as it has begun.
+export inline constexpr bool connect_may_block =
+#ifdef TINYHTTPS_POSIX_SOCKETS
     true;
 #else
     false;
