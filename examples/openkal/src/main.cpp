@@ -84,6 +84,27 @@ bool cancellation_works() {
     return ok;
 }
 
+// THE CONNECT IS BOUNDED ABOVE openkal (0.3.9).
+//
+// The C library's `connect` returns here only once the outcome is known, and at an address nobody answers at
+// that is the system's own patience: two minutes on Linux. 192.0.2.1 is such an address (RFC 5737, kept for
+// documentation). A machine without a route to it refuses at once, which the line says: it is within the
+// bound, and measures nothing. A full listener on this machine would need no network, but the C library keeps
+// 128 sockets for a process and openkal asks for a queue of 128.
+bool connect_is_bounded() {
+    https::Socket socket;
+    const auto start = std::chrono::steady_clock::now();
+    const bool connected = socket.connect("192.0.2.1", 443, 1000);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    if (connected || ms >= 5000) {
+        std::println("connect: WRONG (bound 1000 ms, {} after {} ms)", connected ? "connected" : "returned", ms);
+        return false;
+    }
+    std::println("connect: ok ({} after {} ms)", ms < 900 ? "refused at once, so not measured," : "bound 1000 ms, returned", ms);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -102,6 +123,7 @@ int main() {
     std::println("framing parsers: ok");
 
     if (!cancellation_works()) return 1;
+    if (!connect_is_bounded()) return 1;
 
     https::HttpClientConfig config;
     config.connectTimeoutMs = 15000;

@@ -144,6 +144,9 @@ public:
         // Resolve via the system resolver (getaddrinfo). On Termux/Android a
         // musl-static build can't — its nameservers live in $PREFIX/etc/resolv.conf
         // which libc never reads — so fall back to a manual DNS query there.
+        // `resolved` says that the resolver named an address: when that address does
+        // not answer, a query by hand would find the same one and wait for it again.
+        bool resolved = false;
         auto try_resolved = [&](const char* node, bool numeric) -> bool {
             if (stop_.stop_requested()) return false;
             struct addrinfo hints{};
@@ -156,6 +159,7 @@ public:
             if (::getaddrinfo(node, portStr.c_str(), &hints, &result) != 0 || result == nullptr) {
                 return false;
             }
+            resolved = true;
             bool ok = connect_addrinfo(result, timeoutMs);
             ::freeaddrinfo(result);
             return ok;
@@ -189,7 +193,7 @@ public:
             if (!platform::system_resolver_configured()) {
                 return try_manual() || try_resolved(host, /*numeric=*/false);
             }
-            return try_resolved(host, /*numeric=*/false) || try_manual();
+            return try_resolved(host, /*numeric=*/false) || (!resolved && try_manual());
         }
     }
 
@@ -286,26 +290,15 @@ public:
                 continue;
             }
 
-            int rc = ::connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen));
+            const auto begun = std::chrono::steady_clock::now();
+            const Connect connect = begin_connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen), timeoutMs);
+            if (connect == Connect::abandoned) continue;   // the socket is the thread's to close
 
-            bool connected = false;
-            if (rc == 0) {
-                connected = true;
-            } else {
-#ifdef TINYHTTPS_WINSOCK
-                if (WSAGetLastError() == WSAEWOULDBLOCK) {
-#else
-                if (errno == EINPROGRESS) {
-#endif
-                    // Wait for connection with timeout
-                    if (wait_fd(fd, timeoutMs, false)) {
-                        int err = 0;
-                        socklen_t len = sizeof(err);
-                        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0) {
-                            connected = true;
-                        }
-                    }
-                }
+            bool connected = connect == Connect::done;
+            if (connect == Connect::pending && wait_fd(fd, left_of(timeoutMs, begun), false)) {
+                int err = 0;
+                socklen_t len = sizeof(err);
+                connected = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0;
             }
 
             if (connected) {
@@ -412,6 +405,66 @@ public:
     }
 
 private:
+    // What `::connect` came to. `pending`: the caller waits for the socket. `abandoned`: the call had not
+    // returned when the bound passed or a stop was requested; the thread it runs on closes the socket.
+    enum class Connect { done, pending, failed, abandoned };
+
+    static Connect connect_now(SocketHandle fd, const struct sockaddr* address, int length) {
+        if (::connect(fd, address, length) == 0) return Connect::done;
+#ifdef TINYHTTPS_WINSOCK
+        return WSAGetLastError() == WSAEWOULDBLOCK ? Connect::pending : Connect::failed;
+#else
+        return errno == EINPROGRESS ? Connect::pending : Connect::failed;
+#endif
+    }
+
+    // `::connect`, for at most `timeoutMs` (negative: without a bound) and until a stop is requested, also
+    // where the call returns only once its outcome is known (`platform::connect_may_block`).
+    Connect begin_connect(SocketHandle fd, const struct sockaddr* address, int length, int timeoutMs) const {
+        if constexpr (!platform::connect_may_block) {
+            return connect_now(fd, address, length);
+        } else {
+            struct Attempt {
+                std::mutex lock;
+                std::condition_variable ended;
+                std::optional<Connect> outcome;
+                bool abandoned = false;
+                struct sockaddr_storage address{};
+            };
+            auto attempt = std::make_shared<Attempt>();
+            if (length < 0 || static_cast<std::size_t>(length) > sizeof attempt->address) return Connect::failed;
+            std::memcpy(&attempt->address, address, static_cast<std::size_t>(length));
+            try {
+                std::thread([attempt, fd, length] {
+                    const auto outcome = connect_now(fd, reinterpret_cast<const struct sockaddr*>(&attempt->address), length);
+                    std::unique_lock held(attempt->lock);
+                    attempt->outcome = outcome;
+                    const bool mine = attempt->abandoned;
+                    held.unlock();
+                    if (mine) close_handle(fd); else attempt->ended.notify_one();
+                }).detach();
+            } catch (const std::system_error&) {
+                return connect_now(fd, address, length);   // no thread to be had: the outcome, without the bound
+            }
+            const auto begun = std::chrono::steady_clock::now();
+            std::unique_lock held(attempt->lock);
+            while (!attempt->outcome && !stop_.stop_requested() && left_of(timeoutMs, begun) != 0) {
+                const int left = left_of(timeoutMs, begun);
+                attempt->ended.wait_for(held, std::chrono::milliseconds(left < 0 || left > 50 ? 50 : left));
+            }
+            if (attempt->outcome) return *attempt->outcome;
+            attempt->abandoned = true;
+            return Connect::abandoned;
+        }
+    }
+
+    // What is left of a bound that began at `begun`; a negative bound is none.
+    static int left_of(int timeoutMs, std::chrono::steady_clock::time_point begun) {
+        if (timeoutMs < 0) return timeoutMs;
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count();
+        return spent >= timeoutMs ? 0 : timeoutMs - static_cast<int>(spent);
+    }
+
     SocketHandle fd_ = INVALID_SOCKET_FD;
     std::stop_token stop_;
     std::optional<std::chrono::steady_clock::time_point> deadline_;

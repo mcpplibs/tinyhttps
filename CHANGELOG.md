@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.9
+
+`connectTimeoutMs` bounds the TCP connect above openkal too, and an address that
+does not answer is waited for once.
+
+* The C library above openkal has no `connect` that begins a connection and
+  reports later: on a non-blocking socket as well it returns once the connection
+  stands or has failed. At an address nobody answers at, `connectTimeoutMs =
+  10000` was therefore two minutes on Linux, and a stop token was seen after
+  that. Where the C library may do so (`platform::connect_may_block`) the call is
+  made on a thread of its own, and the bound and the token end the wait for it.
+  The socket of a call that was given up is closed by that thread when the call
+  returns.
+* `Socket::connect` queried the name servers by hand whenever the first attempt
+  had failed, also where the system's resolver had named an address and it was
+  the address that did not answer. The same address was then waited for a second
+  time. The query by hand is made where the resolver names none.
+* `examples/openkal` measures the bound at an address of RFC 5737, and CI
+  requires its line.
+
 ## 0.3.8
 
 The trusted roots of openSUSE and SLE are found. They are in

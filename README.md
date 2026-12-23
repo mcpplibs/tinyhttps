@@ -218,10 +218,11 @@ beneath and not from this library:
   musl, so the Windows `ROOT` certificate store is not read. Set `SSL_CERT_FILE`
   to a PEM bundle of trusted roots; without one every HTTPS connection is
   refused, and `statusText` says so.
-- `connectTimeoutMs` does not bound the TCP connect. `kal_net_connect` has no
-  form that begins a connection and reports its outcome later, so the connect
-  completes or fails before it returns. A stop token is checked before the
-  connect, not during it.
+- The C library's `connect` returns only once the connection stands or has
+  failed, on a non-blocking socket as well. The library therefore makes that call
+  on a thread of its own there, and `connectTimeoutMs` and a stop token end the
+  wait for it as they do elsewhere (0.3.9). A thread left behind ends with the
+  system's own patience, two minutes on Linux, and holds one socket until then.
 - On Windows there is no name resolution: openkal has no resolver interface,
   and musl's reads `/etc/resolv.conf`, which Windows does not have
   ([openkal-musl#46](https://github.com/mcpplibs/openkal-musl/issues/46)). A URL
@@ -237,14 +238,14 @@ Windows). Locally,
 ### 添加依赖
 
 ```bash
-mcpp add tinyhttps@0.3.7
+mcpp add tinyhttps@0.3.9
 ```
 
 或在 `mcpp.toml` 中手动添加：
 
 ```toml
 [dependencies]
-tinyhttps = "0.3.7"
+tinyhttps = "0.3.9"
 ```
 
 ### 构建
