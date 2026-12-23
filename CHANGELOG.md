@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.10
+
+TLS is Mbed TLS 3.6.8, taken as the range `^3.6.8`. Through 0.3.9 it was 3.6.1,
+stated exactly.
+
+* 3.6.2 to 3.6.8 are releases of the same long-term branch. They fix 51 published
+  vulnerabilities, among them ones a TLS client meets: the authentication of the
+  handshake's end, memory read past a message's end, and side channels of the
+  private operations. A handshake message a server sends in several records is
+  put together, where 3.6.1 ended the handshake.
+* The range is what lets one build hold this package and another that uses Mbed
+  TLS (`compat.libgit2` asks for `^3.6.8`); two exact versions could not share it.
+* Nothing changes for a caller. The new session tickets of TLS 1.3 are ignored by
+  the library by default, as this package ignored them, and the name of the server
+  is set before every handshake, which 3.6.3 requires.
+
 ## 0.3.9
 
 `connectTimeoutMs` bounds the TCP connect above openkal too, and an address that
