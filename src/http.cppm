@@ -106,6 +106,7 @@ export struct HttpResponse {
 
 export struct HttpClientConfig {
     std::optional<std::string> proxy;
+    // Until the connection stands: the addresses of the host together, and the TLS handshake with what they left.
     int connectTimeoutMs { 10000 };
     int readTimeoutMs { 60000 };
     bool verifySsl { true };
@@ -1135,6 +1136,7 @@ private:
     bool open_connection(TlsSocket& sock, const ParsedUrl& parsed, std::string& error,
                          std::stop_token stop) {
         sock.set_extra_ca_file(config_.extraCaFile);
+        const auto begun = std::chrono::steady_clock::now();
         if (config_.proxy.has_value()) {
             auto tunnel = proxy_tunnel(parse_proxy_url(config_.proxy.value()),
                                        parsed.host, parsed.port,
@@ -1146,10 +1148,10 @@ private:
             }
             if (tunnel.proxyTls) {
                 return sock.connect_over(std::move(tunnel.proxyTls), parsed.host.c_str(),
-                                         config_.verifySsl, config_.connectTimeoutMs);
+                                         config_.verifySsl, Socket::left_of(config_.connectTimeoutMs, begun));
             }
             return sock.connect_over(std::move(tunnel.socket), parsed.host.c_str(),
-                                     config_.verifySsl, config_.connectTimeoutMs);
+                                     config_.verifySsl, Socket::left_of(config_.connectTimeoutMs, begun));
         }
         return sock.connect(parsed.host.c_str(), parsed.port,
                             config_.connectTimeoutMs, config_.verifySsl);

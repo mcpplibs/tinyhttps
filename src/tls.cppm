@@ -258,12 +258,13 @@ public:
 
     bool connect(const char* host, int port, int timeoutMs, bool verifySsl) {
         error_.clear();
-        // Step 1: TCP connect via Socket
+        // One bound for both steps: the handshake has what the TCP connection left of it.
+        const auto begun = std::chrono::steady_clock::now();
         if (!socket_.connect(host, port, timeoutMs)) {
             return false;
         }
 
-        return setup_tls(host, verifySsl, timeoutMs);
+        return setup_tls(host, verifySsl, Socket::left_of(timeoutMs, begun));
     }
 
     // The read that says which of the four things happened. Prefer it over
