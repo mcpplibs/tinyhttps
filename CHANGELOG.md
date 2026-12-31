@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.11
+
+The addresses of a host are tried beside each other, within one `connectTimeoutMs`.
+
+* Through 0.3.10 they were tried one after the other, and each had the whole bound: a host whose first
+  address leads nowhere (IPv6 on a network that only announces it, one of four addresses that is down)
+  took ten seconds longer to reach, and one that answers at none of four took forty. Now the next address
+  is begun when one fails or has had 250 ms, the others go on, and the first that stands is taken (RFC 8305).
+  The families alternate, from the one the resolver puts first.
+* `connectTimeoutMs` is one bound until the connection stands: the lookup, the addresses together, and the TLS
+  handshake with what they left. Each had it for itself. The system's own lookup cannot be stopped; what it took
+  is taken from the rest. Each wait for a proxy's reply still has the bound for itself.
+* The addresses a lookup by hand finds (Termux and Android) are tried in the same way.
+* `Socket::connect_any` is that for addresses the caller has.
+
 ## 0.3.10
 
 TLS is Mbed TLS 3.6.8, taken as the range `^3.6.8`. Through 0.3.9 it was 3.6.1,

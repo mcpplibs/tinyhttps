@@ -139,39 +139,22 @@ public:
             close();
         }
 
-        auto portStr = std::to_string(port);
+        // One bound for the whole: what the name took is taken from what the addresses have.
+        const auto begun = std::chrono::steady_clock::now();
+        const auto connect_to = [&](const std::vector<Address>& addresses) {
+            return !addresses.empty() && connect_any(addresses, left_of(timeoutMs, begun));
+        };
 
         // Resolve via the system resolver (getaddrinfo). On Termux/Android a
         // musl-static build can't — its nameservers live in $PREFIX/etc/resolv.conf
         // which libc never reads — so fall back to a manual DNS query there.
-        // `resolved` says that the resolver named an address: when that address does
-        // not answer, a query by hand would find the same one and wait for it again.
-        bool resolved = false;
-        auto try_resolved = [&](const char* node, bool numeric) -> bool {
-            if (stop_.stop_requested()) return false;
-            struct addrinfo hints{};
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            hints.ai_protocol = IPPROTO_TCP;
-            if (numeric) hints.ai_flags = AI_NUMERICHOST;
-
-            struct addrinfo* result = nullptr;
-            if (::getaddrinfo(node, portStr.c_str(), &hints, &result) != 0 || result == nullptr) {
-                return false;
-            }
-            resolved = true;
-            bool ok = connect_addrinfo(result, timeoutMs);
-            ::freeaddrinfo(result);
-            return ok;
-        };
-
+        if (stop_.stop_requested()) return false;
         if constexpr (platform::uses_winsock) {
-            return try_resolved(host, /*numeric=*/false);
+            return connect_to(resolve(host, port, /*numeric=*/false));
         } else {
             // Fall back to a manual DNS query when libc can't resolve (Termux:
             // nameservers live in $PREFIX/etc/resolv.conf, which libc ignores).
-            auto try_manual = [&]() -> bool {
-                if (stop_.stop_requested()) return false;
+            auto resolve_by_hand = [&] {
                 // DNS must be snappy: a UDP query to a working resolver answers
                 // in well under a second. Cap it hard (independent of the much
                 // larger connect timeout) so an intermittently-dropped packet to
@@ -182,19 +165,83 @@ public:
                 constexpr int kDnsTimeoutMs = 2500;
                 int dnsTimeout = (timeoutMs > 0 && timeoutMs < kDnsTimeoutMs)
                                      ? timeoutMs : kDnsTimeoutMs;
-                for (const auto& ip : platform::resolve_fallback(host, dnsTimeout)) {
-                    if (try_resolved(ip.c_str(), /*numeric=*/true)) return true;
-                }
-                return false;
+                std::vector<Address> addresses;
+                for (const auto& ip : platform::resolve_fallback(host, dnsTimeout))
+                    for (const auto& address : resolve(ip.c_str(), port, /*numeric=*/true)) addresses.push_back(address);
+                return addresses;
             };
 
             // No libc resolver config but a relocatable one exists → resolve
             // manually first to avoid a multi-second stall on a dead 127.0.0.1:53.
-            if (!platform::system_resolver_configured()) {
-                return try_manual() || try_resolved(host, /*numeric=*/false);
-            }
-            return try_resolved(host, /*numeric=*/false) || (!resolved && try_manual());
+            if (!platform::system_resolver_configured() && connect_to(resolve_by_hand())) return true;
+            if (stop_.stop_requested()) return false;
+            const auto addresses = resolve(host, port, /*numeric=*/false);
+            // When an address the resolver named does not answer, a query by hand
+            // would find the same one and wait for it again.
+            if (!addresses.empty() || !platform::system_resolver_configured()) return connect_to(addresses);
+            return !stop_.stop_requested() && connect_to(resolve_by_hand());
         }
+    }
+
+    // What is left of a bound that began at `begun`; a negative bound is none.
+    static int left_of(int timeoutMs, std::chrono::steady_clock::time_point begun) {
+        if (timeoutMs < 0) return timeoutMs;
+        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count();
+        return spent >= timeoutMs ? 0 : timeoutMs - static_cast<int>(spent);
+    }
+
+    // An address a name resolved to.
+    struct Address {
+        struct sockaddr_storage at{};
+        int length = 0, family = 0, type = 0, protocol = 0;
+    };
+
+    // Connects to the first of `addresses` that answers, all of them together within `timeoutMs` (negative: no
+    // bound). The next is begun when one fails, or has had 250 ms, while the others go on (RFC 8305): a host whose
+    // first address leads nowhere, as IPv6 on a network that only announces it, is reached by another at once. One
+    // after the other, each took the whole bound. The families alternate, from the one the resolver put first.
+    bool connect_any(const std::vector<Address>& addresses, int timeoutMs) {
+        using Clock = std::chrono::steady_clock;
+        constexpr auto kBesideTheLast = std::chrono::milliseconds(250);
+        ensure_platform_started();
+        if (is_valid()) close();
+        const auto order = alternating(addresses);
+        const auto calls = std::make_shared<Calls>();
+        std::vector<Attempt> under_way;
+        std::size_t next = 0;
+        const auto begun = Clock::now();
+        auto due = begun;
+        while (!is_valid() && !stop_.stop_requested() && left_of(timeoutMs, begun) != 0) {
+            const auto now = Clock::now();
+            if (next < order.size() && (under_way.empty() || now >= due)) {
+                auto attempt = begin(*order[next++], calls);
+                due = attempt ? Clock::now() + kBesideTheLast : Clock::now();
+                if (attempt) under_way.push_back(std::move(*attempt));
+            } else if (under_way.empty()) {
+                return false;
+            } else {
+                int wait = left_of(timeoutMs, begun);
+                if (next < order.size()) {
+                    const auto rest = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(due - now).count());
+                    if (wait < 0 || rest < wait) wait = rest;
+                }
+                wait_for_one(under_way, *calls, wait);
+            }
+            for (std::size_t i = 0; i < under_way.size() && !is_valid();) {
+                const auto outcome = outcome_of(under_way[i], *calls);
+                if (outcome == Connect::pending) { ++i; continue; }
+                if (outcome == Connect::done) {
+                    set_non_blocking(under_way[i].fd, false);
+                    fd_ = under_way[i].fd;
+                } else {
+                    close_handle(under_way[i].fd);
+                    due = Clock::now();
+                }
+                under_way.erase(under_way.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+        for (const auto& attempt : under_way) give_up(attempt, *calls);
+        return is_valid();
     }
 
     // The first address `host` resolves to, as network-order bytes: four for
@@ -237,81 +284,6 @@ public:
             }
         }
         return bytes;
-    }
-
-    // Connect to the first reachable address in a resolved list.
-    bool connect_addrinfo(struct addrinfo* result, int timeoutMs) {
-        for (auto* rp = result; rp != nullptr; rp = rp->ai_next) {
-            if (stop_.stop_requested()) return false;
-            SocketHandle fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (fd == INVALID_SOCKET_FD) {
-                continue;
-            }
-
-            // macOS and the BSDs spell "do not raise a signal" as a socket
-            // option rather than as a send flag; `write` below carries the flag
-            // for the platforms that have one.
-            //
-            // NOTHING SELECTS THIS AND NOTHING MAY. It is not a feature, not
-            // a config field and not a runtime probe: the preprocessor reads the
-            // target's own <sys/socket.h> and the answer is already complete.
-            // Measured on this machine — glibc: SO_NOSIGPIPE absent,
-            // MSG_NOSIGNAL 0x4000; musl (Termux, Alpine, openkal-musl):
-            // SO_NOSIGPIPE absent, MSG_NOSIGNAL 0x4000; Darwin/BSD: the reverse;
-            // Windows: neither, and no SIGPIPE to raise.
-            //
-            // Making it selectable would be actively wrong. A consumer who left
-            // it off on macOS would get exactly issue #16 — the process killed
-            // by a signal it never armed — and would get it silently, on a
-            // platform they may not build for themselves. A property that only
-            // prevents harm and costs one setsockopt is not a choice worth
-            // offering; there is no target where the name exists and setting it
-            // is undesirable.
-            //
-            // This does NOT touch the process's signal disposition, so a program
-            // that wants SIGPIPE on its own stdout still gets it. That is the
-            // whole reason to prefer this over mbedtls's `signal(SIGPIPE,
-            // SIG_IGN)`, which changes it for everything the host does.
-            //
-            // Best-effort: a failure leaves the socket with the disposition it
-            // had before this line.
-            //
-            // #ifdef, not `if constexpr`: the name does not exist on Linux or
-            // Windows, and both arms of an `if constexpr` must compile.
-#ifdef SO_NOSIGPIPE
-            int nosigpipe = 1;
-            ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE,
-                         reinterpret_cast<const char*>(&nosigpipe), sizeof(nosigpipe));
-#endif
-
-            // Set non-blocking
-            if (!set_non_blocking(fd, true)) {
-                close_handle(fd);
-                continue;
-            }
-
-            const auto begun = std::chrono::steady_clock::now();
-            const Connect connect = begin_connect(fd, rp->ai_addr, static_cast<int>(rp->ai_addrlen), timeoutMs);
-            if (connect == Connect::abandoned) continue;   // the socket is the thread's to close
-
-            bool connected = connect == Connect::done;
-            if (connect == Connect::pending && wait_fd(fd, left_of(timeoutMs, begun), false)) {
-                int err = 0;
-                socklen_t len = sizeof(err);
-                connected = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0;
-            }
-
-            if (connected) {
-                // Restore blocking mode
-                set_non_blocking(fd, false);
-                fd_ = fd;
-                return true;
-            }
-
-            close_handle(fd);
-        }
-
-        return false;
     }
 
     int read(char* buf, int len) {
@@ -405,12 +377,63 @@ public:
     }
 
 private:
-    // What `::connect` came to. `pending`: the caller waits for the socket. `abandoned`: the call had not
-    // returned when the bound passed or a stop was requested; the thread it runs on closes the socket.
-    enum class Connect { done, pending, failed, abandoned };
+    enum class Connect { pending, done, failed };
 
-    static Connect connect_now(SocketHandle fd, const struct sockaddr* address, int length) {
-        if (::connect(fd, address, length) == 0) return Connect::done;
+    // Where `::connect` returns only once its outcome is known (`platform::connect_may_block`), it is made on a
+    // thread of its own, one for each address, and this is what the thread leaves.
+    struct Call {
+        Address address;
+        std::optional<Connect> outcome;
+        bool given_up = false;           // nobody waits any more: the thread closes the socket
+    };
+    struct Calls {
+        std::mutex lock;
+        std::condition_variable ended;
+    };
+    struct Attempt {
+        SocketHandle fd = INVALID_SOCKET_FD;
+        std::shared_ptr<Call> call;      // none: the call has returned, and the socket says when it stands
+        bool stands = false;
+    };
+
+    // The addresses `node` has for `port`, in the resolver's order.
+    static std::vector<Address> resolve(const char* node, int port, bool numeric) {
+        struct addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        if (numeric) hints.ai_flags = AI_NUMERICHOST;
+
+        std::vector<Address> addresses;
+        struct addrinfo* result = nullptr;
+        if (::getaddrinfo(node, std::to_string(port).c_str(), &hints, &result) != 0) return addresses;
+        for (auto* rp = result; rp != nullptr; rp = rp->ai_next) {
+            Address address;
+            if (static_cast<std::size_t>(rp->ai_addrlen) > sizeof address.at) continue;
+            std::memcpy(&address.at, rp->ai_addr, static_cast<std::size_t>(rp->ai_addrlen));
+            address.length = static_cast<int>(rp->ai_addrlen);
+            address.family = rp->ai_family;
+            address.type = rp->ai_socktype;
+            address.protocol = rp->ai_protocol;
+            addresses.push_back(address);
+        }
+        if (result != nullptr) ::freeaddrinfo(result);
+        return addresses;
+    }
+
+    static std::vector<const Address*> alternating(const std::vector<Address>& addresses) {
+        std::vector<const Address*> first, other, order;
+        for (const auto& a : addresses) (a.family == addresses.front().family ? first : other).push_back(&a);
+        for (std::size_t i = 0; i < first.size() || i < other.size(); ++i) {
+            if (i < first.size()) order.push_back(first[i]);
+            if (i < other.size()) order.push_back(other[i]);
+        }
+        return order;
+    }
+
+    static Connect connect_now(SocketHandle fd, const Address& address) {
+        if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&address.at), static_cast<socklen_t>(address.length)) == 0)
+            return Connect::done;
 #ifdef TINYHTTPS_WINSOCK
         return WSAGetLastError() == WSAEWOULDBLOCK ? Connect::pending : Connect::failed;
 #else
@@ -418,51 +441,132 @@ private:
 #endif
     }
 
-    // `::connect`, for at most `timeoutMs` (negative: without a bound) and until a stop is requested, also
-    // where the call returns only once its outcome is known (`platform::connect_may_block`).
-    Connect begin_connect(SocketHandle fd, const struct sockaddr* address, int length, int timeoutMs) const {
-        if constexpr (!platform::connect_may_block) {
-            return connect_now(fd, address, length);
-        } else {
-            struct Attempt {
-                std::mutex lock;
-                std::condition_variable ended;
-                std::optional<Connect> outcome;
-                bool abandoned = false;
-                struct sockaddr_storage address{};
-            };
-            auto attempt = std::make_shared<Attempt>();
-            if (length < 0 || static_cast<std::size_t>(length) > sizeof attempt->address) return Connect::failed;
-            std::memcpy(&attempt->address, address, static_cast<std::size_t>(length));
-            try {
-                std::thread([attempt, fd, length] {
-                    const auto outcome = connect_now(fd, reinterpret_cast<const struct sockaddr*>(&attempt->address), length);
-                    std::unique_lock held(attempt->lock);
-                    attempt->outcome = outcome;
-                    const bool mine = attempt->abandoned;
-                    held.unlock();
-                    if (mine) close_handle(fd); else attempt->ended.notify_one();
-                }).detach();
-            } catch (const std::system_error&) {
-                return connect_now(fd, address, length);   // no thread to be had: the outcome, without the bound
-            }
-            const auto begun = std::chrono::steady_clock::now();
-            std::unique_lock held(attempt->lock);
-            while (!attempt->outcome && !stop_.stop_requested() && left_of(timeoutMs, begun) != 0) {
-                const int left = left_of(timeoutMs, begun);
-                attempt->ended.wait_for(held, std::chrono::milliseconds(left < 0 || left > 50 ? 50 : left));
-            }
-            if (attempt->outcome) return *attempt->outcome;
-            attempt->abandoned = true;
-            return Connect::abandoned;
+    // A connection to `address`, under way or standing; nothing where none could be begun.
+    static std::optional<Attempt> begin(const Address& address, const std::shared_ptr<Calls>& calls) {
+        const SocketHandle fd = ::socket(address.family, address.type, address.protocol);
+        if (fd == INVALID_SOCKET_FD) return std::nullopt;
+
+        // macOS and the BSDs spell "do not raise a signal" as a socket
+        // option rather than as a send flag; `write` below carries the flag
+        // for the platforms that have one.
+        //
+        // NOTHING SELECTS THIS AND NOTHING MAY. It is not a feature, not
+        // a config field and not a runtime probe: the preprocessor reads the
+        // target's own <sys/socket.h> and the answer is already complete.
+        // Measured on this machine — glibc: SO_NOSIGPIPE absent,
+        // MSG_NOSIGNAL 0x4000; musl (Termux, Alpine, openkal-musl):
+        // SO_NOSIGPIPE absent, MSG_NOSIGNAL 0x4000; Darwin/BSD: the reverse;
+        // Windows: neither, and no SIGPIPE to raise.
+        //
+        // Making it selectable would be actively wrong. A consumer who left
+        // it off on macOS would get exactly issue #16 — the process killed
+        // by a signal it never armed — and would get it silently, on a
+        // platform they may not build for themselves. A property that only
+        // prevents harm and costs one setsockopt is not a choice worth
+        // offering; there is no target where the name exists and setting it
+        // is undesirable.
+        //
+        // This does NOT touch the process's signal disposition, so a program
+        // that wants SIGPIPE on its own stdout still gets it. That is the
+        // whole reason to prefer this over mbedtls's `signal(SIGPIPE,
+        // SIG_IGN)`, which changes it for everything the host does.
+        //
+        // Best-effort: a failure leaves the socket with the disposition it
+        // had before this line.
+        //
+        // #ifdef, not `if constexpr`: the name does not exist on Linux or
+        // Windows, and both arms of an `if constexpr` must compile.
+#ifdef SO_NOSIGPIPE
+        int nosigpipe = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE,
+                     reinterpret_cast<const char*>(&nosigpipe), sizeof(nosigpipe));
+#endif
+
+        if (!set_non_blocking(fd, true)) {
+            close_handle(fd);
+            return std::nullopt;
         }
+        if constexpr (platform::connect_may_block) {
+            auto call = std::make_shared<Call>();
+            call->address = address;
+            try {
+                std::thread([call, calls, fd] {
+                    const auto outcome = connect_now(fd, call->address);
+                    std::unique_lock held(calls->lock);
+                    call->outcome = outcome;
+                    const bool mine = call->given_up;
+                    held.unlock();
+                    if (mine) close_handle(fd); else calls->ended.notify_all();
+                }).detach();
+                return Attempt{fd, std::move(call)};
+            } catch (const std::system_error&) {
+                // No thread to be had: the outcome, without the bound.
+            }
+        }
+        switch (connect_now(fd, address)) {
+            case Connect::done:    return Attempt{fd, nullptr, true};
+            case Connect::pending: return Attempt{fd};
+            case Connect::failed:  break;
+        }
+        close_handle(fd);
+        return std::nullopt;
     }
 
-    // What is left of a bound that began at `begun`; a negative bound is none.
-    static int left_of(int timeoutMs, std::chrono::steady_clock::time_point begun) {
-        if (timeoutMs < 0) return timeoutMs;
-        const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun).count();
-        return spent >= timeoutMs ? 0 : timeoutMs - static_cast<int>(spent);
+    // What came of it by now.
+    static Connect outcome_of(Attempt& attempt, Calls& calls) {
+        if (attempt.stands) return Connect::done;
+        if (attempt.call) {
+            const std::lock_guard held(calls.lock);
+            if (!attempt.call->outcome) return Connect::pending;
+            if (*attempt.call->outcome != Connect::pending) return *attempt.call->outcome;
+        }
+        attempt.call.reset();            // it has returned, and the socket is waited for
+        if (!poll_fd(attempt.fd, 0, false)) return Connect::pending;
+        int err = 0;
+        socklen_t len = sizeof(err);
+        const bool stands = ::getsockopt(attempt.fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0;
+        return stands ? Connect::done : Connect::failed;
+    }
+
+    // Returns when one of them may have come to something, after `timeoutMs` (negative: no bound), or, where a stop
+    // can be requested or a call is on its thread, after 50 ms at most.
+    void wait_for_one(const std::vector<Attempt>& attempts, Calls& calls, int timeoutMs) const {
+        std::vector<SocketHandle> sockets;
+        bool on_a_thread = false;
+        for (const auto& a : attempts) {
+            if (a.stands) return;
+            if (a.call) on_a_thread = true; else sockets.push_back(a.fd);
+        }
+        if ((on_a_thread || stop_.stop_possible()) && (timeoutMs < 0 || timeoutMs > 50)) timeoutMs = 50;
+        if (!sockets.empty()) {
+            // Both kinds at once: the sockets are looked at, and the threads soon again.
+            poll_writable(sockets, on_a_thread && timeoutMs > 10 ? 10 : timeoutMs);
+            return;
+        }
+        std::unique_lock held(calls.lock);
+        const auto ended = [&] { return std::ranges::any_of(attempts, [](const Attempt& a) { return a.call->outcome.has_value(); }); };
+        calls.ended.wait_for(held, std::chrono::milliseconds(timeoutMs), ended);
+    }
+
+    static void give_up(const Attempt& attempt, Calls& calls) {
+        if (attempt.call) {
+            const std::lock_guard held(calls.lock);
+            attempt.call->given_up = true;
+            if (!attempt.call->outcome) return;
+        }
+        close_handle(attempt.fd);
+    }
+
+    static void poll_writable(const std::vector<SocketHandle>& sockets, int timeoutMs) {
+#ifdef TINYHTTPS_WINSOCK
+        std::vector<WSAPOLLFD> all;
+        for (const auto fd : sockets) all.push_back({ fd, POLLOUT, 0 });
+        (void)WSAPoll(all.data(), static_cast<ULONG>(all.size()), timeoutMs);
+#else
+        std::vector<struct pollfd> all;
+        for (const auto fd : sockets) all.push_back({ fd, POLLOUT, 0 });
+        (void)::poll(all.data(), static_cast<nfds_t>(all.size()), timeoutMs);
+#endif
     }
 
     SocketHandle fd_ = INVALID_SOCKET_FD;

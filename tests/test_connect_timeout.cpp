@@ -77,6 +77,49 @@ private:
     std::vector<Handle> queued_;
 };
 
+https::Socket::Address address_of(int port) {
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(static_cast<unsigned short>(port));
+    https::Socket::Address address;
+    std::memcpy(&address.at, &at, sizeof at);
+    address.length = sizeof at;
+    address.family = AF_INET;
+    address.type = SOCK_STREAM;
+    address.protocol = IPPROTO_TCP;
+    return address;
+}
+
+// A listener that takes connections; once shut, its port refuses them.
+class Listener {
+public:
+    Listener() {
+        https::Socket::platform_init();
+        handle_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof at;
+        ::bind(handle_, reinterpret_cast<sockaddr*>(&at), sizeof at);
+        ::listen(handle_, 8);
+        ::getsockname(handle_, reinterpret_cast<sockaddr*>(&at), &length);
+        port_ = ntohs(at.sin_port);
+    }
+    ~Listener() { close(); }
+    Listener& close() {
+        if (open_) shut(handle_);
+        open_ = false;
+        return *this;
+    }
+    [[nodiscard]] int port() const { return port_; }
+
+private:
+    Handle handle_{};
+    int port_ = 0;
+    bool open_ = true;
+};
+
 long long since_ms(Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
 }
@@ -115,4 +158,43 @@ TEST(ConnectTimeout, AStopEndsAnUnansweredConnect) {
     const auto took = since_ms(start);
     stopper.join();
     EXPECT_LT(took, 3000);
+}
+
+// A host whose first address leads nowhere is reached by the next one, which is begun a quarter of a second later.
+TEST(ConnectTimeout, AnAddressBesideOneThatDoesNotAnswerIsReached) {
+    FullListener silent;
+    Listener answers;
+    https::Socket socket;
+    const auto start = Clock::now();
+    EXPECT_TRUE(socket.connect_any({address_of(silent.port()), address_of(answers.port())}, 10000));
+    const auto took = since_ms(start);
+    if (leaves_unanswered) EXPECT_GE(took, 200);
+    EXPECT_LT(took, 3000);
+    // It is a socket like any other: what is sent on it is taken, and nothing is there to read.
+    EXPECT_EQ(socket.write("x", 1), 1);
+    EXPECT_FALSE(socket.wait_readable(50));
+}
+
+// One that refuses is not waited beside: the next is begun at once.
+TEST(ConnectTimeout, TheNextAddressIsBegunWhenOneRefuses) {
+    Listener refuses, answers;
+    refuses.close();
+    https::Socket socket;
+    const auto start = Clock::now();
+    EXPECT_TRUE(socket.connect_any({address_of(refuses.port()), address_of(answers.port())}, 10000));
+    if (leaves_unanswered) EXPECT_LT(since_ms(start), 200);
+    EXPECT_FALSE(https::Socket().connect_any({address_of(refuses.port())}, 10000));
+    EXPECT_FALSE(https::Socket().connect_any({}, 1000));
+}
+
+// The bound is that of all the addresses together.
+TEST(ConnectTimeout, TheAddressesShareOneBound) {
+    FullListener silent;
+    const std::vector<https::Socket::Address> three(3, address_of(silent.port()));
+    https::Socket socket;
+    const auto start = Clock::now();
+    EXPECT_FALSE(socket.connect_any(three, 1000));
+    const auto took = since_ms(start);
+    if (leaves_unanswered) EXPECT_GE(took, 900);
+    EXPECT_LT(took, 1900);
 }
